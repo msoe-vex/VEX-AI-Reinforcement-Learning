@@ -8,7 +8,11 @@ import time
 from gymnasium import spaces
 
 # Import from new modular architecture
-from vex_core.base_env import VexMultiAgentEnv, MESSAGE_SIZE
+from vex_core.base_env import (
+    MESSAGE_SIZE,
+    OPTION_TERMINATION_THRESHOLD,
+    VexMultiAgentEnv,
+)
 from vex_core.config import VexEnvConfig, CommunicationOption
 from pushback import PushBackGame
 from override import OverrideGame
@@ -33,7 +37,7 @@ def load_agent_models(model_dir, agents, device):
     Load models for each agent from the model directory.
     
     Args:
-        model_dir: Directory containing .pt2 exported model files
+        model_dir: Directory containing .pt2 or TorchScript .pt model files
         agents: List of agent IDs
         device: torch device to load models to
         
@@ -45,12 +49,16 @@ def load_agent_models(model_dir, agents, device):
     for agent_id in agents:
         # Search for model files matching the agent_id
         # Try exact match first, then partial match
-        patterns = [
-            os.path.join(model_dir, f"{agent_id}.pt2"),
-            os.path.join(model_dir, f"{agent_id}_*.pt2"),
-            os.path.join(model_dir, f"*_{agent_id}.pt2"),
-            os.path.join(model_dir, f"*{agent_id}*.pt2"),
-        ]
+        patterns = []
+        for suffix in (".pt2", ".pt"):
+            patterns.extend(
+                [
+                    os.path.join(model_dir, f"{agent_id}{suffix}"),
+                    os.path.join(model_dir, f"{agent_id}_*{suffix}"),
+                    os.path.join(model_dir, f"*_{agent_id}{suffix}"),
+                    os.path.join(model_dir, f"*{agent_id}*{suffix}"),
+                ]
+            )
         
         model_path = None
         for pattern in patterns:
@@ -60,25 +68,26 @@ def load_agent_models(model_dir, agents, device):
                 break
         
         if model_path is None:
-            # Fall back to shared_policy.pt2 if no agent-specific model found
-            shared_path = os.path.join(model_dir, "shared_policy.pt2")
-            if os.path.exists(shared_path):
-                model_path = shared_path
+            shared_paths = [
+                os.path.join(model_dir, f"shared_policy{suffix}")
+                for suffix in (".pt2", ".pt")
+            ]
+            model_path = next(
+                (path for path in shared_paths if os.path.exists(path)),
+                None,
+            )
+            if model_path is not None:
                 print(f"Using shared policy for agent {agent_id}")
             else:
-                legacy_paths = glob.glob(os.path.join(model_dir, "*.pt"))
-                if legacy_paths:
-                    raise RuntimeError(
-                        f"Found legacy TorchScript model {legacy_paths[0]}. "
-                        "Re-export the checkpoint with vex_model_compile.py to "
-                        "create a .pt2 model compatible with torch.export."
-                    )
                 raise FileNotFoundError(f"No model found for agent {agent_id} in {model_dir}")
         else:
             print(f"Found model for agent {agent_id}: {model_path}")
         
         try:
-            model = torch.export.load(model_path).module().to(device)
+            if model_path.endswith(".pt"):
+                model = torch.jit.load(model_path, map_location=device).eval()
+            else:
+                model = torch.export.load(model_path).module().to(device)
             models[agent_id] = model
         except Exception as e:
             raise RuntimeError(f"Error loading model for agent {agent_id}: {e}")
@@ -213,6 +222,16 @@ def run_simulation(
 
                 obs_dict = observations[agent_id]
                 obs_np = obs_dict["observations"] if isinstance(obs_dict, dict) and "observations" in obs_dict else obs_dict
+                active_action_values = (
+                    np.asarray(obs_dict.get("active_action", []), dtype=np.float32).reshape(-1)
+                    if isinstance(obs_dict, dict)
+                    else np.zeros(0, dtype=np.float32)
+                )
+                active_action = (
+                    int(np.argmax(active_action_values))
+                    if active_action_values.size and np.max(active_action_values) > 0.5
+                    else None
+                )
 
                 # If communication_mode is copy but test_communication_mode is not NONE, fill the second half of the observation vector with zeros
                 if config.communication_mode == CommunicationOption.COPY and test_communication_mode is not CommunicationOption.COPY:
@@ -237,11 +256,16 @@ def run_simulation(
 
                     action_space = env.action_space(agent_id)
                     if isinstance(action_space, spaces.Tuple):
-                        if test_communication_mode == CommunicationOption.NONE:
-                            message_vector = np.zeros(MESSAGE_SIZE, dtype=np.float32)
+                        if len(action_space.spaces) == 3:
+                            if test_communication_mode == CommunicationOption.NONE:
+                                message_vector = np.zeros(MESSAGE_SIZE, dtype=np.float32)
+                            else:
+                                message_vector = np.random.uniform(
+                                    -1.0, 1.0, size=(MESSAGE_SIZE,)
+                                ).astype(np.float32)
+                            actions_to_take[agent_id] = (action, message_vector, 0)
                         else:
-                            message_vector = np.random.uniform(-1.0, 1.0, size=(MESSAGE_SIZE,)).astype(np.float32)
-                        actions_to_take[agent_id] = (action, message_vector)
+                            actions_to_take[agent_id] = (action, 0)
                     else:
                         actions_to_take[agent_id] = action
 
@@ -254,7 +278,16 @@ def run_simulation(
                     torch.cuda.synchronize(device)
                 inference_start = time.perf_counter()
                 
-                action, message_vector = runner.get_prediction(obs_np, action_mask_np)
+                action, message_vector, termination_probability = runner.get_prediction(
+                    obs_np,
+                    action_mask_np,
+                    active_action=active_action,
+                )
+                should_stop = (
+                    active_action is not None
+                    and action != active_action
+                    and termination_probability >= OPTION_TERMINATION_THRESHOLD
+                )
                 
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -267,9 +300,16 @@ def run_simulation(
 
                 action_space = env.action_space(agent_id)
                 if isinstance(action_space, spaces.Tuple):
-                    if test_communication_mode == CommunicationOption.NONE:
-                        message_vector = np.zeros(MESSAGE_SIZE, dtype=np.float32)
-                    actions_to_take[agent_id] = (action, message_vector)
+                    if len(action_space.spaces) == 3:
+                        if message_vector is None:
+                            message_vector = np.zeros(MESSAGE_SIZE, dtype=np.float32)
+                        actions_to_take[agent_id] = (
+                            action,
+                            message_vector,
+                            int(should_stop),
+                        )
+                    else:
+                        actions_to_take[agent_id] = (action, int(should_stop))
                 else:
                     actions_to_take[agent_id] = action
 
