@@ -140,6 +140,10 @@ def compile_checkpoint_to_torchscript(game: VexGame, checkpoint_path: str, outpu
             msg_log_std = getattr(rl_module, "msg_log_std", None)
             attention_unit = getattr(rl_module, "attention_unit", None)
             termination_head = getattr(rl_module, "termination_head", None)
+            if termination_head is None:
+                raise RuntimeError(
+                    f"Policy {policy_id} has no Option-Critic termination head."
+                )
 
             class CombinedHead(nn.Module):
                 """Return action logits, optional message parameters, and per-option beta."""
@@ -230,6 +234,11 @@ def compile_checkpoint_to_torchscript(game: VexGame, checkpoint_path: str, outpu
             exported = torch.export.export(export_model, (dummy_obs, dummy_mask))
             torch.export.save(exported, save_path)
             print(f"✓ SUCCESS: Saved exported model to {save_path}")
+
+            torchscript_path = os.path.join(output_path, f"{policy_id}.pt")
+            traced = torch.jit.trace(export_model, (dummy_obs, dummy_mask))
+            torch.jit.save(traced, torchscript_path)
+            print(f"✓ SUCCESS: Saved TorchScript model to {torchscript_path}")
 
         else:
             print("Could not find clean encoder in custom model.")

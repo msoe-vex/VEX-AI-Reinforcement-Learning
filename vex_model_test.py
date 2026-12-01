@@ -37,7 +37,7 @@ def load_agent_models(model_dir, agents, device):
     Load models for each agent from the model directory.
     
     Args:
-        model_dir: Directory containing .pt2 exported model files
+        model_dir: Directory containing .pt2 or TorchScript .pt model files
         agents: List of agent IDs
         device: torch device to load models to
         
@@ -49,12 +49,16 @@ def load_agent_models(model_dir, agents, device):
     for agent_id in agents:
         # Search for model files matching the agent_id
         # Try exact match first, then partial match
-        patterns = [
-            os.path.join(model_dir, f"{agent_id}.pt2"),
-            os.path.join(model_dir, f"{agent_id}_*.pt2"),
-            os.path.join(model_dir, f"*_{agent_id}.pt2"),
-            os.path.join(model_dir, f"*{agent_id}*.pt2"),
-        ]
+        patterns = []
+        for suffix in (".pt2", ".pt"):
+            patterns.extend(
+                [
+                    os.path.join(model_dir, f"{agent_id}{suffix}"),
+                    os.path.join(model_dir, f"{agent_id}_*{suffix}"),
+                    os.path.join(model_dir, f"*_{agent_id}{suffix}"),
+                    os.path.join(model_dir, f"*{agent_id}*{suffix}"),
+                ]
+            )
         
         model_path = None
         for pattern in patterns:
@@ -64,25 +68,26 @@ def load_agent_models(model_dir, agents, device):
                 break
         
         if model_path is None:
-            # Fall back to shared_policy.pt2 if no agent-specific model found
-            shared_path = os.path.join(model_dir, "shared_policy.pt2")
-            if os.path.exists(shared_path):
-                model_path = shared_path
+            shared_paths = [
+                os.path.join(model_dir, f"shared_policy{suffix}")
+                for suffix in (".pt2", ".pt")
+            ]
+            model_path = next(
+                (path for path in shared_paths if os.path.exists(path)),
+                None,
+            )
+            if model_path is not None:
                 print(f"Using shared policy for agent {agent_id}")
             else:
-                legacy_paths = glob.glob(os.path.join(model_dir, "*.pt"))
-                if legacy_paths:
-                    raise RuntimeError(
-                        f"Found legacy TorchScript model {legacy_paths[0]}. "
-                        "Re-export the checkpoint with vex_model_compile.py to "
-                        "create a .pt2 model compatible with torch.export."
-                    )
                 raise FileNotFoundError(f"No model found for agent {agent_id} in {model_dir}")
         else:
             print(f"Found model for agent {agent_id}: {model_path}")
         
         try:
-            model = torch.export.load(model_path).module().to(device)
+            if model_path.endswith(".pt"):
+                model = torch.jit.load(model_path, map_location=device).eval()
+            else:
+                model = torch.export.load(model_path).module().to(device)
             models[agent_id] = model
         except Exception as e:
             raise RuntimeError(f"Error loading model for agent {agent_id}: {e}")

@@ -1,6 +1,9 @@
+import os
+import tempfile
+import unittest
+
 import numpy as np
 import torch
-import unittest
 from torch import nn
 
 from ray.rllib.core.columns import Columns
@@ -12,19 +15,24 @@ from vex_core.base_env import (
 )
 from vex_core.base_game import ActionStep
 from vex_custom_model import VexCustomPPO
-from vex_model_training import _option_critic_termination_loss, env_creator
+from vex_model_training import (
+    OPTION_CRITIC_SWITCHING_COST,
+    _option_critic_termination_loss,
+    env_creator,
+)
 from vex_model_run import VexModelRunner
+from vex_model_test import load_agent_models
 
 
 def _attention_action(action: int, should_stop: int = 0):
     return action, np.zeros(MESSAGE_SIZE, dtype=np.float32), should_stop
 
 
-def _make_env() -> VexMultiAgentEnv:
+def _make_env(communication_mode: str = "attention") -> VexMultiAgentEnv:
     return env_creator(
         {
             "game": "override",
-            "communication_mode": "attention",
+            "communication_mode": communication_mode,
             "randomize": False,
         }
     )
@@ -72,7 +80,31 @@ class _ConstantOptionModel(nn.Module):
         return torch.cat([logits, message, beta], dim=-1)
 
 
+class _TraceableOptionModel(nn.Module):
+    def forward(self, observation, action_mask):
+        action_logits = torch.log(action_mask + 1e-10)
+        beta = torch.full_like(action_logits, 0.25)
+        return torch.cat([action_logits, beta], dim=-1)
+
+
 class OptionCriticTests(unittest.TestCase):
+    def test_positive_switching_cost_penalizes_termination(self):
+        self.assertGreater(OPTION_CRITIC_SWITCHING_COST, 0.0)
+        beta = torch.tensor([[0.7]])
+        active_action = torch.ones_like(beta)
+        neutral_advantage = torch.zeros(1)
+
+        loss = _option_critic_termination_loss(
+            beta, active_action, neutral_advantage
+        )
+
+        self.assertTrue(
+            torch.isclose(
+                loss,
+                beta.squeeze() * OPTION_CRITIC_SWITCHING_COST,
+            )
+        )
+
     def test_termination_loss_uses_active_option_advantage_and_switching_cost(self):
         beta = torch.tensor([[0.2, 0.7], [0.3, 0.8]], requires_grad=True)
         active_action = torch.tensor([[1.0, 0.0], [0.0, 0.0]])
@@ -156,8 +188,60 @@ class OptionCriticTests(unittest.TestCase):
                             (sampled_action[-1] == 0) | (sampled_action[-1] == 1)
                         )
                     )
+                    self.assertTrue(
+                        torch.all(
+                            (output["termination_probabilities"] >= 0)
+                            & (output["termination_probabilities"] <= 1)
+                        )
+                    )
                 finally:
                     env.close()
+
+    def test_torchscript_artifact_loads_and_evaluates_beta(self):
+        env = _make_env(communication_mode="none")
+        try:
+            observations, _ = env.reset(seed=3)
+            agent = env.possible_agents[0]
+            observation = observations[agent]["observations"]
+            action_count = env.game.num_actions
+            traced_model = torch.jit.trace(
+                _TraceableOptionModel(),
+                (
+                    torch.as_tensor(observation).unsqueeze(0),
+                    torch.ones(1, action_count),
+                ),
+            )
+
+            with tempfile.TemporaryDirectory() as artifact_dir:
+                model_path = os.path.join(artifact_dir, f"{agent}.pt")
+                torch.jit.save(traced_model, model_path)
+                loaded_model = load_agent_models(
+                    artifact_dir,
+                    [agent],
+                    torch.device("cpu"),
+                )[agent]
+                self.assertAlmostEqual(
+                    float(
+                        loaded_model(
+                            torch.as_tensor(observation).unsqueeze(0),
+                            torch.ones(1, action_count),
+                        )[0, action_count].item()
+                    ),
+                    0.25,
+                )
+                runner = VexModelRunner(
+                    model_path=model_path,
+                    game=env.game,
+                    agent_name=agent,
+                )
+                beta = runner.evaluate_termination(
+                    observation,
+                    active_action=0,
+                )
+
+            self.assertAlmostEqual(beta, 0.25)
+        finally:
+            env.close()
 
     def test_same_action_continues_but_different_action_is_interrupted_with_penalty(self):
         env = _make_env()
@@ -224,6 +308,7 @@ class OptionCriticTests(unittest.TestCase):
             )
             self.assertGreaterEqual(result[3], OPTION_TERMINATION_THRESHOLD)
             self.assertTrue(result[4])
+            self.assertEqual(result[1][0], "PREEMPTED;")
 
             same_action_result = runner.get_inference(
                 observation,

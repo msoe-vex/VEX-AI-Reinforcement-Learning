@@ -57,12 +57,18 @@ class VexModelRunner:
         if self.model is None and self.model_path:
             try:
                 if self.model_path.endswith(".pt"):
-                    raise RuntimeError(
-                        f"{self.model_path} is a legacy TorchScript artifact. "
-                        "Re-export the checkpoint with vex_model_compile.py to "
-                        "create a .pt2 model compatible with torch.export."
+                    self.model = torch.jit.load(
+                        self.model_path, map_location=self.device
+                    ).eval()
+                elif self.model_path.endswith(".pt2"):
+                    self.model = torch.export.load(self.model_path).module().to(
+                        self.device
                     )
-                self.model = torch.export.load(self.model_path).module().to(self.device)
+                else:
+                    raise ValueError(
+                        f"Unsupported model format for {self.model_path}; "
+                        "expected a .pt or .pt2 artifact."
+                    )
                 print(f"Successfully loaded exported model from {self.model_path}")
             except Exception as exc:
                 raise RuntimeError(
@@ -365,11 +371,11 @@ class VexModelRunner:
             and action != int(active_action)
             and termination_probability >= OPTION_TERMINATION_THRESHOLD
         )
-        split_actions = (
-            self.game.split_action(action, observation, self.robot)
-            if active_action is None or should_stop
-            else []
-        )
+        split_actions = []
+        if active_action is None or should_stop:
+            split_actions = self.game.split_action(action, observation, self.robot)
+            if should_stop:
+                split_actions.insert(0, "PREEMPTED;")
         return action, split_actions, message_vector, termination_probability, should_stop
 
     def run_action(self, action):
