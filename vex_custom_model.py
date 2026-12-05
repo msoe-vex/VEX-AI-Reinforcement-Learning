@@ -95,7 +95,8 @@ class FusionEncoder(nn.Module):
             fused = self.core_net(x)
             
         fused = self.fused_net(fused)
-        recurrent_output, _ = self.gru(fused)
+        initial_hidden = torch.zeros_like(fused[:, 0, :]).unsqueeze(0)
+        recurrent_output, _ = self.gru(fused, initial_hidden)
         output = self.output_net(recurrent_output)
         return output if is_sequence else output[:, 0, :]
 

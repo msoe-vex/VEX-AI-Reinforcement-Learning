@@ -14,13 +14,13 @@ from vex_core.base_env import (
     VexMultiAgentEnv,
 )
 from vex_core.base_game import ActionStep
-from vex_custom_model import VexCustomPPO
+from vex_custom_model import FusionEncoder, VexCustomPPO
 from vex_model_training import (
     OPTION_CRITIC_SWITCHING_COST,
     _option_critic_termination_loss,
     env_creator,
 )
-from vex_model_run import VexModelRunner
+from vex_model_run import VexModelRunner, _restore_exported_gru_module
 from vex_model_test import load_agent_models
 
 
@@ -88,6 +88,50 @@ class _TraceableOptionModel(nn.Module):
 
 
 class OptionCriticTests(unittest.TestCase):
+    def test_exported_gru_is_restored_as_device_aware_module(self):
+        class ExportableEncoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = FusionEncoder(core_dim=4, comm_dim=2)
+
+            def forward(self, observation):
+                return self.encoder(observation)
+
+        model = torch.export.export(
+            ExportableEncoder().eval(),
+            (torch.randn(1, 6),),
+        ).module()
+
+        _restore_exported_gru_module(model)
+        self.assertIsInstance(model.encoder.gru, nn.GRU)
+        if torch.cuda.is_available():
+            model.to("cuda")
+            flattened_storage_pointers = {
+                parameter.untyped_storage().data_ptr()
+                for parameter in model.encoder.gru.parameters()
+            }
+            output = model(torch.empty(1, 6, device="cuda"))
+            self.assertEqual(len(flattened_storage_pointers), 1)
+            self.assertEqual(output.device.type, "cuda")
+        else:
+            model.to("meta")
+            output = model(torch.empty(1, 6, device="meta"))
+            self.assertEqual(output.device.type, "meta")
+        self.assertEqual(output.shape, (1, 512))
+
+    def test_exported_gru_hidden_state_follows_input_device(self):
+        encoder = FusionEncoder(core_dim=4, comm_dim=2).eval()
+        exported_encoder = torch.export.export(
+            encoder,
+            (torch.randn(1, 6),),
+        ).module()
+        exported_encoder.to("meta")
+
+        output = exported_encoder(torch.empty(1, 6, device="meta"))
+
+        self.assertEqual(output.device.type, "meta")
+        self.assertEqual(output.shape, (1, encoder.output_dim))
+
     def test_positive_switching_cost_penalizes_termination(self):
         self.assertGreater(OPTION_CRITIC_SWITCHING_COST, 0.0)
         beta = torch.tensor([[0.7]])

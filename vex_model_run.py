@@ -7,6 +7,34 @@ from vex_core.config import CommunicationOption
 from vex_core.base_env import MESSAGE_SIZE, OPTION_TERMINATION_THRESHOLD
 from typing import Optional
 
+
+def _restore_exported_gru_module(model: torch.nn.Module) -> None:
+    encoder = getattr(model, "encoder", None)
+    exported_gru = getattr(encoder, "gru", None)
+    if type(exported_gru) is not torch.nn.Module:
+        return
+
+    gru_parameters = dict(exported_gru.named_parameters(recurse=False))
+    weight_ih = gru_parameters.get("weight_ih_l0")
+    weight_hh = gru_parameters.get("weight_hh_l0")
+    if weight_ih is None or weight_hh is None:
+        raise RuntimeError("Exported GRU is missing its input or hidden weights.")
+
+    gru = torch.nn.GRU(
+        input_size=weight_ih.shape[1],
+        hidden_size=weight_hh.shape[1],
+        batch_first=True,
+        bias="bias_ih_l0" in gru_parameters,
+    )
+    expected_parameters = dict(gru.named_parameters(recurse=False))
+    if gru_parameters.keys() != expected_parameters.keys():
+        raise RuntimeError("Exported GRU parameters do not match a single-layer GRU.")
+
+    for name, parameter in gru_parameters.items():
+        setattr(gru, name, parameter)
+    encoder.gru = gru
+
+
 class VexModelRunner:
     def __init__(self, model_path: str, game: VexGame, temperature: float = 1.0, agent_name: str = None, model: torch.nn.Module = None):
         self.model_path = model_path
@@ -26,6 +54,9 @@ class VexModelRunner:
         self._comm_mode_name = "none"
 
         self.model = model
+        if self.model is not None:
+            _restore_exported_gru_module(self.model)
+            self.model = self.model.to(self.device)
 
         # Normalize communication mode to a lowercase string so this runner
         # remains stable even if CommunicationOption enums come from different modules.
@@ -61,9 +92,7 @@ class VexModelRunner:
                         self.model_path, map_location=self.device
                     ).eval()
                 elif self.model_path.endswith(".pt2"):
-                    self.model = torch.export.load(self.model_path).module().to(
-                        self.device
-                    )
+                    self.model = torch.export.load(self.model_path).module()
                 else:
                     raise ValueError(
                         f"Unsupported model format for {self.model_path}; "
