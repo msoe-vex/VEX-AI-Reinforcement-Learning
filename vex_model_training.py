@@ -821,6 +821,7 @@ if __name__ == "__main__":
         config=config.to_dict(),
         storage_path=output_directory,
         checkpoint_freq=checkpoint_freq,
+        checkpoint_at_end=True,
         keep_checkpoints_num=1,  # Keep 1 best checkpoint
         checkpoint_score_attr=checkpoint_metric,  # Use this metric for best checkpoint
         sync_config=tune.SyncConfig(
